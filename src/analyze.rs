@@ -4,8 +4,11 @@
 //! reconstructed: each key press is matched against the earliest unjudged
 //! object (osu!stable note lock) using the hit windows and circle radius.
 //!
-//! Known approximations: stacking offsets are ignored, slider bodies are not
-//! followed (only the head click is used to advance), and lazer-only mods
+//! A slider's head (its first click) is an aim object like a circle: the
+//! click is judged on position and timing. The rest of the slider is not
+//! followed, but its end position is where the next jump is measured from.
+//!
+//! Known approximations: stacking offsets are ignored, and lazer-only mods
 //! that change difficulty are not visible in the legacy mod bitmask.
 
 use crate::beatmap::{self, Beatmap, Kind};
@@ -27,8 +30,8 @@ pub const MODS_NOT_PLAYED: u32 = MOD_RELAX | MOD_AUTO | MOD_AUTOPILOT | MOD_CINE
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlayMetrics {
     pub n_objects: usize,
-    /// Circle-aim objects: circles that follow another circle at a distance
-    /// of at least `jump_thresh` radii.
+    /// Circle-aim objects: circles and slider heads at least `jump_thresh`
+    /// radii away from where the previous circle or slider ended.
     pub n_aim: usize,
     pub n300_aim: usize,
     pub n_miss_aim: usize,
@@ -106,12 +109,12 @@ pub fn analyze(bm: &Beatmap, rp: &Replay, jump_thresh: f64) -> Option<PlayMetric
     let last_time = frames.last()?.time as f64;
 
     // Objects the replay actually reached (a failed play stops early).
-    let objs: Vec<(f64, f64, f64, Kind)> = bm
-        .objects
-        .iter()
-        .filter(|o| o.time <= last_time)
-        .map(|o| (o.x, if flip { 384.0 - o.y } else { o.y }, o.time, o.kind))
-        .collect();
+    let fy = |y: f64| if flip { 384.0 - y } else { y };
+    let reached = || bm.objects.iter().filter(|o| o.time <= last_time);
+    let objs: Vec<(f64, f64, f64, Kind)> = reached().map(|o| (o.x, fy(o.y), o.time, o.kind)).collect();
+    // Where and when each object leaves the cursor: the slider's far end, or
+    // the object itself for a circle.
+    let ends: Vec<(f64, f64, f64)> = reached().map(|o| (o.end_x, fy(o.end_y), o.end_time)).collect();
     if objs.is_empty() {
         return None;
     }
@@ -165,9 +168,11 @@ pub fn analyze(bm: &Beatmap, rp: &Replay, jump_thresh: f64) -> Option<PlayMetric
     let mut vels = Vec::new();
     let mut errs = Vec::new();
     for i in 1..objs.len() {
-        let (px, py, pt, pk) = objs[i - 1];
+        let (px, py, pt) = ends[i - 1];
         let (x, y, t, k) = objs[i];
-        if k != Kind::Circle || pk != Kind::Circle {
+        // Circles and slider heads count. After a spinner the cursor can be
+        // anywhere, so there is no jump to measure.
+        if k == Kind::Spinner || objs[i - 1].3 == Kind::Spinner {
             continue;
         }
         let dist = ((x - px).powi(2) + (y - py).powi(2)).sqrt();
