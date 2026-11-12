@@ -2,7 +2,10 @@
 
 `osu-area` measures your osu! circle-aim accuracy from replays, predicts it for each session, backtests that prediction on every past map, and uses the result to decide whether your tablet area should change.
 
-It is a single Rust binary with no runtime dependencies.
+It is written in Rust and needs nothing else installed. There are two programs:
+
+- `osu-area-tray`: the background app. On Windows it has no window and sits in the notification area (the hidden icons menu).
+- `osu-area`: the command-line tool.
 
 ## Build
 
@@ -10,9 +13,49 @@ It is a single Rust binary with no runtime dependencies.
 cargo build --release
 ```
 
-The binary is `target/release/osu-area` (`osu-area.exe` on Windows).
+The programs are in `target/release/`. Every push also builds Windows `.exe` files on GitHub: open the latest run under the repository's Actions tab and download `osu-area-windows`.
 
-## Use
+## Background app
+
+Run `osu-area-tray`. It then works on its own:
+
+- **Finds osu!** by looking for the running game, and remembers its folder, so it keeps watching after osu! closes.
+- **Saves every replay.** osu! writes a replay for each local score into `Data/r`. Each new one, and anything you export to `Replays`, is copied to the app's `replays` folder and analysed.
+- **Watches beatmaps.** A replay for a map that is not in `Songs` yet is kept and analysed once the map appears.
+- **Reads the tablet area** from OpenTabletDriver's settings and logs it with each play.
+- **Updates the decision** after every new play.
+
+Right-click the tray icon for:
+
+- the current state: osu!, tablet area, plays logged, and the latest decision;
+- **Check now**: run the decision again;
+- **Apply recommended area**: change the area in OpenTabletDriver, available only when a change is recommended;
+- **Apply area changes automatically**: off by default. When on, a recommended area is applied by itself, but never while osu! is running;
+- **Start when I sign in**;
+- **Open latest report**, **Open data folder**, **Quit**.
+
+Files are kept in `%LOCALAPPDATA%\osu-area` (`~/.local/share/osu-area` on Linux). `config.json` there holds the settings; `service.log` records what the app did.
+
+The same things are available from the command line:
+
+```
+osu-area status              what the app sees right now
+osu-area service             run the background service in a console window
+osu-area startup on|off      start the tray app at sign-in (Windows)
+osu-area tablet              show the tablet driver's area
+osu-area tablet --set 100x62.5
+```
+
+### Limits of the background app
+
+- **Not yet run on Windows.** The Windows code is type-checked and the service logic is tested against a fake osu! folder, but the tray icon, the startup entry and the real OpenTabletDriver have not been tried.
+- **Failed and quit plays are not saved by osu!**, so there is no replay to pick up. Only plays that produce a local score are saved.
+- **osu!lazer** keeps maps and replays in its own store. Only replays you export are seen, and `songs_dir` in `config.json` must point to a folder of `.osu` files.
+- **Tablet area changes** are written to OpenTabletDriver's `settings.json` (a backup is kept next to it), and the driver's console tool is asked to load it. If that fails, restart OpenTabletDriver. The area's centre is kept; only width and height change.
+- The area is read from the saved settings, so an area changed in OpenTabletDriver but not saved is not seen.
+- Other tablet drivers are not supported. Without OpenTabletDriver, set `area_w_mm` and `area_h_mm` in `config.json`.
+
+## Use from the command line
 
 1. Ingest replays. The first time, say which tablet area you play on (width x height in mm):
 
@@ -34,7 +77,7 @@ The binary is `target/release/osu-area` (`osu-area.exe` on Windows).
 
 ## What it measures
 
-- **Circle-aim object:** a circle that follows another circle at a distance of at least 2 radii (`--jump-thresh`). Sliders and spinners are left out.
+- **Circle-aim object:** a circle or a slider's head (its first click) that is at least 2 radii (`--jump-thresh`) from where the previous object ended. For a slider, that is the end of its path. Slider bodies and spinners are not judged.
 - **300 rate:** the share of circle-aim objects hit as a 300.
 - **Cursor error:** the mean distance from the cursor to the circle centre, in radii.
 - **Session:** plays with less than 60 minutes between them (`--session-gap-min`).
@@ -61,11 +104,12 @@ Two predictors estimate each play's 300 rate before the session it belongs to, u
 - at least two areas have 10 or more plays each, including the current one;
 - another logged area is predicted to be at least 1 percentage point better, with a 95% lower bound above zero.
 
-Otherwise the answer is "keep the current area", with the reason. Only areas you have actually played on are compared, so with a single logged area the gate stays closed. The tool never changes tablet or osu! settings itself.
+Otherwise the answer is "keep the current area", with the reason. Only areas you have actually played on are compared, so with a single logged area the gate stays closed. The tablet area is only changed when you choose **Apply recommended area**, run `osu-area tablet --set`, or turn on automatic changes.
 
 ## Limits
 
 - Stack offsets are ignored and slider bodies are not followed.
+- A slider head is judged on timing like a circle. osu!stable itself gives a slider head full marks for any click inside the hit window, so this is stricter than the in-game result.
 - Mods: HR, EZ, DT/NC and HT are handled. Lazer-only mods that change difficulty are not visible in the replay's mod field.
 - Relax, Autopilot, Auto and non-standard game modes are skipped.
 - The hit reconstruction has only been tested on generated replays. Check a few real plays against the in-game result screen before trusting the numbers.

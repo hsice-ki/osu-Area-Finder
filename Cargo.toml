@@ -11,9 +11,15 @@ lzma-rs = "0.3.0"
 md5 = "0.8.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sysinfo = { version = "0.40.3", default-features = false, features = ["system"] }
 
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+
+[target."cfg(windows)".dependencies]
+tray-icon = "0.26.1"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading"] }
+winreg = "0.56.0"
