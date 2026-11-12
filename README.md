@@ -77,7 +77,7 @@ osu-area tablet --set 100x62.5
 
 ## What it measures
 
-- **Circle-aim object:** a circle that follows another circle at a distance of at least 2 radii (`--jump-thresh`). Sliders and spinners are left out.
+- **Circle-aim object:** a circle or a slider's head (its first click) that is at least 2 radii (`--jump-thresh`) from where the previous object ended. For a slider, that is the end of its path. Slider bodies and spinners are not judged.
 - **300 rate:** the share of circle-aim objects hit as a 300.
 - **Cursor error:** the mean distance from the cursor to the circle centre, in radii.
 - **Session:** plays with less than 60 minutes between them (`--session-gap-min`).
@@ -109,6 +109,7 @@ Otherwise the answer is "keep the current area", with the reason. Only areas you
 ## Limits
 
 - Stack offsets are ignored and slider bodies are not followed.
+- A slider head is judged on timing like a circle. osu!stable itself gives a slider head full marks for any click inside the hit window, so this is stricter than the in-game result.
 - Mods: HR, EZ, DT/NC and HT are handled. Lazer-only mods that change difficulty are not visible in the replay's mod field.
 - Relax, Autopilot, Auto and non-standard game modes are skipped.
 - The hit reconstruction has only been tested on generated replays. Check a few real plays against the in-game result screen before trusting the numbers.
