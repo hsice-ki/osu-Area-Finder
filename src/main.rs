@@ -1,8 +1,10 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use clap::{Args, Parser, Subcommand};
-use osu_area::{analyze, backtest, beatmap, gate, predict, replay, report, store, util};
+use osu_area::ingest::Outcome;
+use osu_area::service::{self, Service, SystemProbe};
+use osu_area::{backtest, beatmap, config, gate, ingest, otd, pipeline, startup, store};
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(name = "osu-area", version, about = "Track osu! circle-aim accuracy, backtest its prediction and gate tablet-area changes")]
@@ -19,6 +21,21 @@ enum Cmd {
     Backtest(RunArgs),
     /// Backtest, then decide which predictor to trust and whether the tablet area changes
     Decide(RunArgs),
+    /// Run the background service in this window (the tray app runs the same thing hidden)
+    Service,
+    /// Show what the background service sees right now
+    Status,
+    /// Start the tray app when you sign in to Windows
+    Startup {
+        #[arg(value_parser = ["on", "off", "status"])]
+        action: String,
+    },
+    /// Show the tablet driver's area, or change it with --set
+    Tablet {
+        /// New area, WIDTHxHEIGHT in mm
+        #[arg(long)]
+        set: Option<String>,
+    },
 }
 
 #[derive(Args)]
@@ -71,17 +88,21 @@ struct RunArgs {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Ingest(a) => ingest(a),
+        Cmd::Ingest(a) => ingest_cmd(a),
         Cmd::Backtest(a) => run(a, false),
         Cmd::Decide(a) => run(a, true),
+        Cmd::Service => service_cmd(),
+        Cmd::Status => status_cmd(),
+        Cmd::Startup { action } => startup_cmd(&action),
+        Cmd::Tablet { set } => tablet_cmd(set),
     }
 }
 
-fn ingest(a: IngestArgs) -> Result<()> {
+fn ingest_cmd(a: IngestArgs) -> Result<()> {
     std::fs::create_dir_all(&a.data)?;
     let plays_path = a.data.join("plays.csv");
     let mut plays = store::load(&plays_path)?;
-    let (area_w, area_h) = match &a.area {
+    let area = match &a.area {
         Some(s) => store::parse_area(s)?,
         None => plays
             .iter()
@@ -102,82 +123,29 @@ fn ingest(a: IngestArgs) -> Result<()> {
             bad += 1;
             continue;
         };
-        let id = beatmap::md5_hex(&bytes);
-        if seen.contains(&id) {
-            dup += 1;
-            continue;
-        }
-        let rp = match replay::parse(&bytes) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("skipping {}: {e:#}", f.display());
-                bad += 1;
-                continue;
+        match ingest::ingest_bytes(&bytes, &index, area, a.jump_thresh, &seen) {
+            Outcome::Added(p) => {
+                seen.insert(p.replay_id.clone());
+                plays.push(*p);
+                added += 1;
             }
-        };
-        if rp.mode != 0 || rp.mods & analyze::MODS_NOT_PLAYED != 0 {
-            skipped += 1;
-            continue;
+            Outcome::Duplicate => dup += 1,
+            Outcome::NoMap => no_map += 1,
+            Outcome::Skipped => skipped += 1,
+            Outcome::Bad(e) => {
+                eprintln!("skipping {}: {e}", f.display());
+                bad += 1;
+            }
         }
-        let Some(map_path) = index.map.get(&rp.beatmap_md5.to_ascii_lowercase()) else {
-            no_map += 1;
-            continue;
-        };
-        let text = std::fs::read(map_path).with_context(|| format!("reading {}", map_path.display()))?;
-        let bm = beatmap::parse(&String::from_utf8_lossy(&text))?;
-        if bm.mode != 0 {
-            skipped += 1;
-            continue;
-        }
-        let Some(m) = analyze::analyze(&bm, &rp, a.jump_thresh) else {
-            bad += 1;
-            continue;
-        };
-        seen.insert(id.clone());
-        plays.push(store::Play {
-            replay_id: id,
-            beatmap_md5: rp.beatmap_md5.clone(),
-            timestamp: rp.timestamp,
-            time_utc: util::iso(rp.timestamp),
-            player: rp.player.clone(),
-            title: format!("{} - {}", bm.artist, bm.title),
-            version: bm.version.clone(),
-            mods: rp.mods,
-            lazer: rp.is_lazer(),
-            area_w_mm: area_w,
-            area_h_mm: area_h,
-            n_objects: m.n_objects,
-            n_aim: m.n_aim,
-            n300_aim: m.n300_aim,
-            n_miss_aim: m.n_miss_aim,
-            acc300: m.acc300,
-            norm_err: m.norm_err,
-            cs: m.cs,
-            od: m.od,
-            ar: m.ar,
-            bpm: m.bpm,
-            radius: m.radius,
-            jump_mean: m.jump_mean,
-            jump_p90: m.jump_p90,
-            vel_mean: m.vel_mean,
-        });
-        added += 1;
     }
     plays.sort_by_key(|p| p.timestamp);
     store::save(&plays_path, &plays)?;
     println!(
         "added {added} (area {} mm), already ingested {dup}, beatmap not found {no_map}, other mode or auto/relax {skipped}, unreadable {bad}",
-        store::area_key(area_w, area_h)
+        store::area_key(area.0, area.1)
     );
     println!("{} plays in {}", plays.len(), plays_path.display());
     Ok(())
-}
-
-fn write(dir: &Path, name: &str, body: &str) -> Result<PathBuf> {
-    std::fs::create_dir_all(dir)?;
-    let path = dir.join(name);
-    std::fs::write(&path, body).with_context(|| format!("writing {}", path.display()))?;
-    Ok(path)
 }
 
 fn run(a: RunArgs, decide: bool) -> Result<()> {
@@ -196,45 +164,90 @@ fn run(a: RunArgs, decide: bool) -> Result<()> {
         ..Default::default()
     };
 
-    let bt = backtest::run(&plays, &cfg);
-    let cmp = backtest::compare(&bt, &cfg);
-    let pd = gate::predictor_gate(&cmp, &th);
-    let ad = gate::area_gate(&plays, &bt, &cfg, &th, pd.pass);
-    let hist: Vec<f64> = bt.preds.iter().map(|p| p.actual).collect();
-    let next = predict::ewma(&hist, cfg.alpha);
-
-    let mut w = csv::Writer::from_path(a.data.join("sessions.csv"))?;
-    for s in &bt.sessions {
-        w.serialize(s)?;
-    }
-    w.flush()?;
-
-    let date = util::date(util::now_unix());
-    let md = report::markdown(&date, &bt, &cmp, &pd, &ad, next);
-    let rpath = write(&a.reports, &format!("backtest_{date}.md"), &md)?;
-
+    let ev = pipeline::evaluate(&plays, &cfg, &th);
+    let rpath = pipeline::write_report(&ev, &a.data, &a.reports)?;
     if decide {
-        print!("{}", report::summary(&bt, &pd, &ad, next));
-        let rec = report::DecisionRecord {
-            date: date.clone(),
-            config: &cfg,
-            thresholds: &th,
-            comparison: &cmp,
-            predictor: &pd,
-            area: &ad,
-            next_session_baseline: next,
-        };
-        let dpath = write(&a.decisions, &format!("decision_{date}.json"), &serde_json::to_string_pretty(&rec)?)?;
+        print!("{}", ev.summary());
+        let dpath = pipeline::write_decision(&ev, &cfg, &th, &a.decisions)?;
         println!("decision: {}", dpath.display());
     } else {
         println!(
             "{} plays in {} sessions; {} scored by both predictors",
-            cmp.n_plays, cmp.n_sessions, cmp.n_paired
+            ev.cmp.n_plays, ev.cmp.n_sessions, ev.cmp.n_paired
         );
-        if let (Some(b), Some(c)) = (cmp.mae_b0_pp, cmp.mae_c1_pp) {
+        if let (Some(b), Some(c)) = (ev.cmp.mae_b0_pp, ev.cmp.mae_c1_pp) {
             println!("mean absolute error per map: baseline {b:.2} pp, candidate {c:.2} pp");
         }
     }
     println!("report: {}", rpath.display());
+    Ok(())
+}
+
+fn service_cmd() -> Result<()> {
+    let home = config::home_dir();
+    let mut svc = Service::new(&home)?;
+    let mut probe = SystemProbe::new();
+    println!("osu-area service running. Files are in {}. Press Ctrl+C to stop.", home.display());
+    let mut last = None;
+    loop {
+        let status = svc.tick(&probe.probe())?;
+        if last.as_ref() != Some(&status) {
+            println!("\n{}", service::describe(&status));
+            if !status.decision.is_empty() && last.as_ref().map(|l: &service::Status| &l.decision) != Some(&status.decision) {
+                println!("{}", status.decision);
+            }
+        }
+        let wait = service::poll_interval(&status);
+        last = Some(status);
+        std::thread::sleep(wait);
+    }
+}
+
+fn status_cmd() -> Result<()> {
+    let home = config::home_dir();
+    let mut svc = Service::new(&home)?;
+    // Look, but do not ingest: a half-written replay must stay untouched.
+    svc.min_age_secs = u64::MAX;
+    let status = svc.tick(&SystemProbe::new().probe())?;
+    println!("Files: {}", home.display());
+    print!("{}", service::describe(&status));
+    println!("Start at sign-in: {}", if startup::is_enabled() { "on" } else { "off" });
+    println!("Apply area changes automatically: {}", if svc.cfg.auto_apply { "on" } else { "off" });
+    if !status.decision.is_empty() {
+        println!("\n{}", status.decision);
+    }
+    Ok(())
+}
+
+fn startup_cmd(action: &str) -> Result<()> {
+    match action {
+        "on" => startup::set_enabled(true)?,
+        "off" => startup::set_enabled(false)?,
+        _ => {}
+    }
+    println!("Start at sign-in: {}", if startup::is_enabled() { "on" } else { "off" });
+    Ok(())
+}
+
+fn tablet_cmd(set: Option<String>) -> Result<()> {
+    let home = config::home_dir();
+    let mut svc = Service::new(&home)?;
+    let probe = SystemProbe::new().probe();
+    if let Some(area) = set {
+        println!("{}", svc.apply_area(&area, &probe)?);
+    }
+    let path = svc.cfg.otd_settings.clone().or_else(otd::default_settings_path);
+    match path.as_deref().map(otd::read_area) {
+        Some(Ok(Some(a))) => println!(
+            "Tablet area: {} mm, centred at {:.2}, {:.2}",
+            store::area_key(a.width, a.height),
+            a.x,
+            a.y
+        ),
+        Some(Ok(None)) => println!("No tablet area found in {}", path.unwrap().display()),
+        Some(Err(e)) => println!("Cannot read the tablet settings: {e:#}"),
+        None => println!("Cannot find the OpenTabletDriver settings folder"),
+    }
+    println!("OpenTabletDriver: {}", if probe.otd_daemon.is_some() { "running" } else { "not running" });
     Ok(())
 }
