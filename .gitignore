@@ -1,0 +1,5 @@
+/target
+# Personal play data and generated output
+/data/
+/reports/
+/decisions/
