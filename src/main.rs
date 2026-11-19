@@ -185,6 +185,7 @@ fn run(a: RunArgs, decide: bool) -> Result<()> {
 fn service_cmd() -> Result<()> {
     let home = config::home_dir();
     let mut svc = Service::new(&home)?;
+    svc.decide()?;
     let mut probe = SystemProbe::new();
     println!("osu-area service running. Files are in {}. Press Ctrl+C to stop.", home.display());
     let mut last = None;

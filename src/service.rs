@@ -124,7 +124,6 @@ pub struct Service {
 
 impl Service {
     pub fn new(home: &Path) -> Result<Service> {
-        std::fs::create_dir_all(home.join("data"))?;
         let cfg = Config::load(home)?;
         let plays = store::load(&home.join("data").join("plays.csv"))?;
         let seen_files = store::load_seen(&home.join("data").join("seen_replays.csv"))?;
@@ -146,7 +145,8 @@ impl Service {
             thresholds: Thresholds::default(),
         };
         if !svc.plays.is_empty() {
-            svc.decide()?;
+            let ev = pipeline::evaluate(&svc.plays, &svc.bt_cfg, &svc.thresholds);
+            svc.set_summary(&ev);
         }
         Ok(svc)
     }
@@ -173,13 +173,21 @@ impl Service {
     }
 
     /// Re-run the backtest and both gates, and write the report and decision.
+    /// Hosts call this once at startup; `Service::new` and `status` never write.
     pub fn decide(&mut self) -> Result<()> {
+        if self.plays.is_empty() {
+            return Ok(());
+        }
         let ev = pipeline::evaluate(&self.plays, &self.bt_cfg, &self.thresholds);
         pipeline::write_report(&ev, &self.home.join("data"), &self.reports_dir())?;
         pipeline::write_decision(&ev, &self.bt_cfg, &self.thresholds, &self.home.join("decisions"))?;
+        self.set_summary(&ev);
+        Ok(())
+    }
+
+    fn set_summary(&mut self, ev: &pipeline::Evaluation) {
         self.status.decision = ev.summary();
         self.status.recommended = ev.area.recommended.clone();
-        Ok(())
     }
 
     pub fn set_auto_apply(&mut self, on: bool) -> Result<()> {
@@ -355,6 +363,7 @@ impl Service {
         if fresh.is_empty() && self.nomap.is_empty() {
             return Ok(());
         }
+        std::fs::create_dir_all(self.home.join("data"))?;
 
         let mut added = 0;
         match (area, songs.as_deref().filter(|s| s.is_dir())) {

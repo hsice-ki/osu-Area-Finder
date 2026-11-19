@@ -228,3 +228,27 @@ fn read_only_tick_writes_and_ingests_nothing() {
     assert_eq!(svc.tick(&fx.running()).unwrap().plays, 1);
     assert!(fx.home.join("data/seen_replays.csv").exists());
 }
+
+#[test]
+fn starting_the_service_writes_no_reports() {
+    let fx = Fixture::new("noreport");
+    std::fs::write(&fx.otd, OTD).unwrap();
+    std::fs::write(fx.osu.join("Data/r/a.osr"), replay_bytes(&fx.md5, 1_700_000_000, 0)).unwrap();
+    fx.service().tick(&fx.running()).unwrap(); // writes the play log, report and decision
+    std::fs::remove_dir_all(fx.home.join("reports")).unwrap();
+    std::fs::remove_dir_all(fx.home.join("decisions")).unwrap();
+    std::fs::remove_file(fx.home.join("data/sessions.csv")).unwrap();
+
+    let svc = fx.service();
+    assert!(svc.status().decision.contains("Tablet area"), "{}", svc.status().decision);
+    assert!(!fx.home.join("reports").exists());
+    assert!(!fx.home.join("decisions").exists());
+    assert!(!fx.home.join("data/sessions.csv").exists());
+}
+
+#[test]
+fn starting_on_a_new_home_creates_no_folders() {
+    let fx = Fixture::new("nofolders");
+    let _svc = fx.service();
+    assert!(!fx.home.join("data").exists());
+}
