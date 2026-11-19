@@ -2,7 +2,8 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Play {
@@ -74,6 +75,31 @@ pub fn save(path: &Path, plays: &[Play]) -> Result<()> {
     let mut w = csv::Writer::from_path(path).with_context(|| format!("writing {}", path.display()))?;
     for p in plays {
         w.serialize(p)?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
+/// Replay files already handled (`data/seen_replays.csv`): path, size, mtime.
+pub fn load_seen(path: &Path) -> Result<HashMap<PathBuf, (u64, u64)>> {
+    let mut seen = HashMap::new();
+    if path.exists() {
+        let mut rdr = csv::ReaderBuilder::new().has_headers(false).from_path(path)?;
+        for rec in rdr.records().flatten() {
+            if let (Some(p), Some(Ok(s)), Some(Ok(t))) =
+                (rec.get(0), rec.get(1).map(str::parse), rec.get(2).map(str::parse))
+            {
+                seen.insert(PathBuf::from(p), (s, t));
+            }
+        }
+    }
+    Ok(seen)
+}
+
+pub fn save_seen(path: &Path, seen: &HashMap<PathBuf, (u64, u64)>) -> Result<()> {
+    let mut w = csv::WriterBuilder::new().has_headers(false).from_path(path)?;
+    for (p, (s, t)) in seen {
+        w.write_record([p.to_string_lossy().as_ref(), &s.to_string(), &t.to_string()])?;
     }
     w.flush()?;
     Ok(())

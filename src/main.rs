@@ -67,22 +67,22 @@ struct RunArgs {
     #[arg(long, default_value = "decisions")]
     decisions: PathBuf,
     /// Minutes without a play before a new session starts
-    #[arg(long, default_value_t = 60.0)]
+    #[arg(long, default_value_t = backtest::Config::default().session_gap_min)]
     session_gap_min: f64,
     /// Ignore plays with fewer circle-aim objects than this
-    #[arg(long, default_value_t = 10)]
+    #[arg(long, default_value_t = backtest::Config::default().min_aim)]
     min_aim: usize,
     /// Plays scored by both predictors before the candidate can win
-    #[arg(long, default_value_t = 30)]
+    #[arg(long, default_value_t = gate::Thresholds::default().min_paired_plays)]
     min_plays: usize,
     /// Required error improvement of the candidate, percentage points
-    #[arg(long, default_value_t = 1.0)]
+    #[arg(long, default_value_t = gate::Thresholds::default().min_improve_pp)]
     min_improve: f64,
     /// Plays needed on a tablet area before it can be compared
-    #[arg(long, default_value_t = 10)]
+    #[arg(long, default_value_t = gate::Thresholds::default().min_plays_per_area)]
     min_plays_per_area: usize,
     /// Required predicted gain of a new area, percentage points
-    #[arg(long, default_value_t = 1.0)]
+    #[arg(long, default_value_t = gate::Thresholds::default().min_area_gain_pp)]
     min_area_gain: f64,
 }
 
@@ -117,32 +117,31 @@ fn ingest_cmd(a: IngestArgs) -> Result<()> {
     println!("{} replay file(s), {} beatmap(s) indexed", files.len(), index.map.len());
 
     let mut seen: HashSet<String> = plays.iter().map(|p| p.replay_id.clone()).collect();
-    let (mut added, mut dup, mut no_map, mut skipped, mut bad) = (0, 0, 0, 0, 0);
+    let mut counts = ingest::Counts::default();
     for f in &files {
         let Ok(bytes) = std::fs::read(f) else {
-            bad += 1;
+            counts.bad += 1;
             continue;
         };
-        match ingest::ingest_bytes(&bytes, &index, area, a.jump_thresh, &seen) {
-            Outcome::Added(p) => {
-                seen.insert(p.replay_id.clone());
-                plays.push(*p);
-                added += 1;
-            }
-            Outcome::Duplicate => dup += 1,
-            Outcome::NoMap => no_map += 1,
-            Outcome::Skipped => skipped += 1,
-            Outcome::Bad(e) => {
-                eprintln!("skipping {}: {e}", f.display());
-                bad += 1;
-            }
+        let outcome = ingest::ingest_bytes(&bytes, &index, area, a.jump_thresh, &seen);
+        if let Outcome::Bad(e) = &outcome {
+            eprintln!("skipping {}: {e}", f.display());
+        }
+        if let Some(p) = counts.record(outcome) {
+            seen.insert(p.replay_id.clone());
+            plays.push(*p);
         }
     }
     plays.sort_by_key(|p| p.timestamp);
     store::save(&plays_path, &plays)?;
     println!(
-        "added {added} (area {} mm), already ingested {dup}, beatmap not found {no_map}, other mode or auto/relax {skipped}, unreadable {bad}",
-        store::area_key(area.0, area.1)
+        "added {} (area {} mm), already ingested {}, beatmap not found {}, other mode or auto/relax {}, unreadable {}",
+        counts.added,
+        store::area_key(area.0, area.1),
+        counts.duplicate,
+        counts.no_map,
+        counts.skipped,
+        counts.bad
     );
     println!("{} plays in {}", plays.len(), plays_path.display());
     Ok(())
@@ -186,6 +185,7 @@ fn run(a: RunArgs, decide: bool) -> Result<()> {
 fn service_cmd() -> Result<()> {
     let home = config::home_dir();
     let mut svc = Service::new(&home)?;
+    svc.decide()?;
     let mut probe = SystemProbe::new();
     println!("osu-area service running. Files are in {}. Press Ctrl+C to stop.", home.display());
     let mut last = None;
@@ -206,8 +206,8 @@ fn service_cmd() -> Result<()> {
 fn status_cmd() -> Result<()> {
     let home = config::home_dir();
     let mut svc = Service::new(&home)?;
-    // Look, but do not ingest: a half-written replay must stay untouched.
-    svc.min_age_secs = u64::MAX;
+    // Look, but do not ingest or write: a half-written replay must stay untouched.
+    svc.read_only = true;
     let status = svc.tick(&SystemProbe::new().probe())?;
     println!("Files: {}", home.display());
     print!("{}", service::describe(&status));
@@ -236,7 +236,7 @@ fn tablet_cmd(set: Option<String>) -> Result<()> {
     if let Some(area) = set {
         println!("{}", svc.apply_area(&area, &probe)?);
     }
-    let path = svc.cfg.otd_settings.clone().or_else(otd::default_settings_path);
+    let path = svc.otd_settings();
     match path.as_deref().map(otd::read_area) {
         Some(Ok(Some(a))) => println!(
             "Tablet area: {} mm, centred at {:.2}, {:.2}",
@@ -248,6 +248,6 @@ fn tablet_cmd(set: Option<String>) -> Result<()> {
         Some(Err(e)) => println!("Cannot read the tablet settings: {e:#}"),
         None => println!("Cannot find the OpenTabletDriver settings folder"),
     }
-    println!("OpenTabletDriver: {}", if probe.otd_daemon.is_some() { "running" } else { "not running" });
+    println!("OpenTabletDriver: {}", service::running_text(probe.otd_daemon.is_some()));
     Ok(())
 }

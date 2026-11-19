@@ -132,6 +132,40 @@ fn area_gains(
     Some(cands.iter().map(|&a| (mean_with(a) - base) * 100.0).collect())
 }
 
+/// Session-clustered bootstrap of `area_gains`, refitting the model each time.
+/// Returns, per candidate, the resampled gains (unsorted).
+fn bootstrap_gains(
+    rows: &[(usize, f64, f64)],
+    sess: &[usize],
+    plays: &[Play],
+    cur: (f64, f64),
+    cands: &[(f64, f64)],
+    cfg: &Config,
+) -> Vec<Vec<f64>> {
+    let mut clusters: Vec<Vec<(usize, f64, f64)>> = Vec::new();
+    let mut last = usize::MAX;
+    for (r, &s) in rows.iter().zip(sess) {
+        if s != last {
+            clusters.push(Vec::new());
+            last = s;
+        }
+        clusters.last_mut().unwrap().push(*r);
+    }
+    let mut boot: Vec<Vec<f64>> = vec![Vec::new(); cands.len()];
+    let mut rng = Rng::new(cfg.seed ^ 0xA2EA);
+    for _ in 0..cfg.bootstrap_reps.clamp(1, 1000) {
+        let sample: Vec<(usize, f64, f64)> = (0..clusters.len())
+            .flat_map(|_| clusters[rng.below(clusters.len())].iter().copied())
+            .collect();
+        if let Some(g) = area_gains(&sample, plays, cur, cands, cfg.lambda) {
+            for (b, v) in boot.iter_mut().zip(g) {
+                b.push(v);
+            }
+        }
+    }
+    boot
+}
+
 pub fn area_gate(
     plays: &[Play],
     bt: &Backtest,
@@ -196,28 +230,7 @@ pub fn area_gate(
         let sess: Vec<usize> = bt.preds.iter().filter(|p| p.b0.is_some()).map(|p| p.session).collect();
 
         if let Some(point) = area_gains(&rows, plays, cur, &cands, cfg.lambda) {
-            // Session-clustered bootstrap, refitting the model each time.
-            let mut clusters: Vec<Vec<(usize, f64, f64)>> = Vec::new();
-            let mut last = usize::MAX;
-            for (r, &s) in rows.iter().zip(&sess) {
-                if s != last {
-                    clusters.push(Vec::new());
-                    last = s;
-                }
-                clusters.last_mut().unwrap().push(*r);
-            }
-            let mut boot: Vec<Vec<f64>> = vec![Vec::new(); cands.len()];
-            let mut rng = Rng::new(cfg.seed ^ 0xA2EA);
-            for _ in 0..cfg.bootstrap_reps.clamp(1, 1000) {
-                let sample: Vec<(usize, f64, f64)> = (0..clusters.len())
-                    .flat_map(|_| clusters[rng.below(clusters.len())].iter().copied())
-                    .collect();
-                if let Some(g) = area_gains(&sample, plays, cur, &cands, cfg.lambda) {
-                    for (b, v) in boot.iter_mut().zip(g) {
-                        b.push(v);
-                    }
-                }
-            }
+            let mut boot = bootstrap_gains(&rows, &sess, plays, cur, &cands, cfg);
             let mut best: Option<(usize, f64, f64)> = None;
             for (i, key) in cand_keys.iter().enumerate() {
                 boot[i].sort_by(|a, b| a.total_cmp(b));
