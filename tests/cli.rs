@@ -113,3 +113,31 @@ fn ingest_backtest_decide() {
     assert!(json["area"]["recommended"].is_null());
     assert_eq!(std::fs::read_dir(dir.join("reports")).unwrap().count(), 1);
 }
+
+#[test]
+fn status_and_tablet_write_nothing() {
+    let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli_status_home");
+    let _ = std::fs::remove_dir_all(&home);
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_osu-area"))
+            .env("OSU_AREA_HOME", &home)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "osu-area {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+
+    // Fresh home: nothing exists before, nothing is created by either command.
+    run(&["status"]);
+    run(&["tablet"]);
+    assert!(!home.exists(), "status/tablet created {}", home.display());
+
+    // With a play log present, startup evaluation runs in memory only.
+    std::fs::create_dir_all(home.join("data")).unwrap();
+    store::save(&home.join("data/plays.csv"), &[store::Play { area_w_mm: 100.0, area_h_mm: 62.5, ..Default::default() }]).unwrap();
+    run(&["status"]);
+    run(&["tablet"]);
+    assert!(!home.join("reports").exists());
+    assert!(!home.join("decisions").exists());
+    assert!(!home.join("data/sessions.csv").exists());
+}
