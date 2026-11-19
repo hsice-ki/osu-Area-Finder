@@ -42,6 +42,9 @@ fn worker(home: &Path, rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
             return;
         }
     };
+    if let Err(e) = svc.decide() {
+        log(home, &format!("cannot refresh decision: {e:#}"));
+    }
     let mut probe = SystemProbe::new();
     let mut last_msg = String::new();
     loop {

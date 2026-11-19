@@ -10,8 +10,9 @@ use crate::config::Config;
 use crate::gate::Thresholds;
 use crate::ingest::{self, Outcome};
 use crate::osu::{self, OsuDirs};
+use crate::otd::{self, TabletArea};
 use crate::store::{self, Play};
-use crate::{otd, pipeline, util};
+use crate::{pipeline, util};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -104,6 +105,8 @@ pub struct Service {
     seen_ids: HashSet<String>,
     /// Replay files already handled, with the size and time they had.
     seen_files: HashMap<PathBuf, (u64, u64)>,
+    /// Set when `seen_files` changed and must be written before the next tick ends.
+    seen_dirty: bool,
     index: Option<SongIndex>,
     index_songs: Option<PathBuf>,
     index_mtime: Option<SystemTime>,
@@ -113,44 +116,37 @@ pub struct Service {
     /// A replay file is left alone until it is this old, so a file the game
     /// is still writing is never read half-finished.
     pub min_age_secs: u64,
+    /// Look at folders and processes, but write nothing and ingest nothing.
+    pub read_only: bool,
     pub bt_cfg: backtest::Config,
     pub thresholds: Thresholds,
 }
 
 impl Service {
     pub fn new(home: &Path) -> Result<Service> {
-        std::fs::create_dir_all(home.join("data"))?;
         let cfg = Config::load(home)?;
         let plays = store::load(&home.join("data").join("plays.csv"))?;
-        let mut seen_files = HashMap::new();
-        let seen_path = home.join("data").join("seen_replays.csv");
-        if seen_path.exists() {
-            let mut rdr = csv::ReaderBuilder::new().has_headers(false).from_path(&seen_path)?;
-            for rec in rdr.records().flatten() {
-                if let (Some(p), Some(Ok(s)), Some(Ok(t))) =
-                    (rec.get(0), rec.get(1).map(str::parse), rec.get(2).map(str::parse))
-                {
-                    seen_files.insert(PathBuf::from(p), (s, t));
-                }
-            }
-        }
+        let seen_files = store::load_seen(&home.join("data").join("seen_replays.csv"))?;
         let mut svc = Service {
             home: home.to_path_buf(),
             cfg,
             seen_ids: plays.iter().map(|p| p.replay_id.clone()).collect(),
             plays,
             seen_files,
+            seen_dirty: false,
             index: None,
             index_songs: None,
             index_mtime: None,
             nomap: HashSet::new(),
             status: Status::default(),
             min_age_secs: 2,
+            read_only: false,
             bt_cfg: backtest::Config::default(),
             thresholds: Thresholds::default(),
         };
         if !svc.plays.is_empty() {
-            svc.decide()?;
+            let ev = pipeline::evaluate(&svc.plays, &svc.bt_cfg, &svc.thresholds);
+            svc.set_summary(&ev);
         }
         Ok(svc)
     }
@@ -171,29 +167,27 @@ impl Service {
         self.home.join("reports")
     }
 
-    fn otd_settings(&self) -> Option<PathBuf> {
+    /// The OpenTabletDriver settings file: the configured one, or the default location.
+    pub fn otd_settings(&self) -> Option<PathBuf> {
         self.cfg.otd_settings.clone().or_else(otd::default_settings_path)
     }
 
-    fn save_seen(&self) -> Result<()> {
-        let mut w = csv::WriterBuilder::new()
-            .has_headers(false)
-            .from_path(self.home.join("data").join("seen_replays.csv"))?;
-        for (p, (s, t)) in &self.seen_files {
-            w.write_record([p.to_string_lossy().as_ref(), &s.to_string(), &t.to_string()])?;
-        }
-        w.flush()?;
-        Ok(())
-    }
-
     /// Re-run the backtest and both gates, and write the report and decision.
+    /// Hosts call this once at startup; `Service::new` and `status` never write.
     pub fn decide(&mut self) -> Result<()> {
+        if self.plays.is_empty() {
+            return Ok(());
+        }
         let ev = pipeline::evaluate(&self.plays, &self.bt_cfg, &self.thresholds);
         pipeline::write_report(&ev, &self.home.join("data"), &self.reports_dir())?;
         pipeline::write_decision(&ev, &self.bt_cfg, &self.thresholds, &self.home.join("decisions"))?;
+        self.set_summary(&ev);
+        Ok(())
+    }
+
+    fn set_summary(&mut self, ev: &pipeline::Evaluation) {
         self.status.decision = ev.summary();
         self.status.recommended = ev.area.recommended.clone();
-        Ok(())
     }
 
     pub fn set_auto_apply(&mut self, on: bool) -> Result<()> {
@@ -225,6 +219,10 @@ impl Service {
         self.apply_area(&rec, probe)
     }
 
+    fn save_seen(&self) -> Result<()> {
+        store::save_seen(&self.home.join("data").join("seen_replays.csv"), &self.seen_files)
+    }
+
     fn archive(&mut self, src: &Path, id: &str, mtime: u64) {
         let dir = self.archive_dir();
         if src.starts_with(&dir) {
@@ -244,6 +242,7 @@ impl Service {
         let Ok(bytes) = std::fs::read(path) else { return false };
         let Some(index) = self.index.as_ref() else { return false };
         let outcome = ingest::ingest_bytes(&bytes, index, area, self.cfg.jump_thresh, &self.seen_ids);
+        self.seen_dirty = true;
         if !matches!(outcome, Outcome::Bad(_)) {
             self.archive(path, &ingest::replay_id(&bytes), st.1);
         }
@@ -276,30 +275,56 @@ impl Service {
 
     /// One pass. Never panics on a missing folder; problems end up in `message`.
     pub fn tick(&mut self, probe: &Probe) -> Result<Status> {
-        // osu!
+        let dirs = self.detect_osu(probe)?;
+        self.status.otd_running = probe.otd_daemon.is_some();
+        let driver_area = self.read_driver_area();
+        let (area, source) = self.resolve_area(driver_area);
+        self.status.area = area;
+        self.status.area_source = source;
+
+        if !self.read_only {
+            self.ingest_new(dirs.as_ref(), area)?;
+        }
+        self.status.waiting_for_map = self.nomap.len();
+        self.status.plays = self.plays.len();
+        if !self.read_only {
+            self.auto_apply(probe, driver_area);
+        }
+        Ok(self.status.clone())
+    }
+
+    /// Finds osu!, remembers its folder, and returns the folders it uses.
+    fn detect_osu(&mut self, probe: &Probe) -> Result<Option<OsuDirs>> {
         self.status.osu_running = probe.osu_exe.is_some();
         if let Some(root) = probe.osu_exe.as_deref().and_then(Path::parent) {
             if self.cfg.osu_dir.as_deref() != Some(root) {
                 self.cfg.osu_dir = Some(root.to_path_buf());
-                self.cfg.save(&self.home)?;
+                if !self.read_only {
+                    self.cfg.save(&self.home)?;
+                }
                 self.status.message = format!("Found osu! at {}", root.display());
             }
         }
         let dirs = self.cfg.osu_dir.as_deref().map(OsuDirs::from_root);
         self.status.osu_dir = self.cfg.osu_dir.clone();
         self.status.lazer = dirs.as_ref().is_some_and(|d| d.lazer);
+        Ok(dirs)
+    }
 
-        // Tablet driver
-        self.status.otd_running = probe.otd_daemon.is_some();
-        let driver_area = match self.otd_settings().map(|p| otd::read_area(&p)) {
+    fn read_driver_area(&mut self) -> Option<TabletArea> {
+        match self.otd_settings().map(|p| otd::read_area(&p)) {
             Some(Ok(a)) => a,
             Some(Err(e)) => {
                 self.status.message = format!("Cannot read the tablet settings: {e:#}");
                 None
             }
             None => None,
-        };
-        let (area, source) = if let Some(a) = driver_area {
+        }
+    }
+
+    /// The area new plays are logged with, and where that value came from.
+    fn resolve_area(&self, driver: Option<TabletArea>) -> (Option<(f64, f64)>, &'static str) {
+        if let Some(a) = driver {
             (Some((a.width, a.height)), "tablet driver")
         } else if let Some(p) = self.plays.iter().max_by_key(|p| p.timestamp) {
             (Some((p.area_w_mm, p.area_h_mm)), "last play")
@@ -307,17 +332,14 @@ impl Service {
             (Some(a), "config")
         } else {
             (None, "")
-        };
-        self.status.area = area;
-        self.status.area_source = source;
+        }
+    }
 
-        // New replay files
-        let mut replay_dirs = dirs.as_ref().map(|d| d.replay_dirs.clone()).unwrap_or_default();
-        replay_dirs.extend(self.cfg.replay_dirs.iter().cloned());
-        let songs = self.cfg.songs_dir.clone().or_else(|| dirs.as_ref().and_then(|d| d.songs.clone()));
+    /// Replays in the osu! and configured folders that are new and old enough to read.
+    fn scan_fresh(&self, replay_dirs: &[PathBuf]) -> Vec<PathBuf> {
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let mut fresh: Vec<PathBuf> = Vec::new();
-        for dir in &replay_dirs {
+        let mut fresh = Vec::new();
+        for dir in replay_dirs {
             for f in beatmap::find_files(dir, "osr") {
                 let Some(st) = stamp(&f) else { continue };
                 if self.seen_files.get(&f) == Some(&st) || self.nomap.contains(&f) {
@@ -329,63 +351,78 @@ impl Service {
                 fresh.push(f);
             }
         }
+        fresh
+    }
+
+    /// Ingest new replays, log the plays, and save the state they change.
+    fn ingest_new(&mut self, dirs: Option<&OsuDirs>, area: Option<(f64, f64)>) -> Result<()> {
+        let mut replay_dirs = dirs.map(|d| d.replay_dirs.clone()).unwrap_or_default();
+        replay_dirs.extend(self.cfg.replay_dirs.iter().cloned());
+        let songs = self.cfg.songs_dir.clone().or_else(|| dirs.and_then(|d| d.songs.clone()));
+        let fresh = self.scan_fresh(&replay_dirs);
+        if fresh.is_empty() && self.nomap.is_empty() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(self.home.join("data"))?;
 
         let mut added = 0;
-        let seen_before = self.seen_files.len();
-        if !fresh.is_empty() || !self.nomap.is_empty() {
-            match (area, songs.as_deref().filter(|s| s.is_dir())) {
-                (None, _) => {
-                    self.status.message =
-                        "Tablet area unknown: open OpenTabletDriver, or set area_w_mm and area_h_mm in config.json".into();
+        match (area, songs.as_deref().filter(|s| s.is_dir())) {
+            (None, _) => {
+                self.status.message =
+                    "Tablet area unknown: open OpenTabletDriver, or set area_w_mm and area_h_mm in config.json".into();
+            }
+            (_, None) => {
+                self.status.message = if self.status.lazer {
+                    "osu!lazer keeps maps in its own store: set songs_dir in config.json to a folder of .osu files".into()
+                } else {
+                    "Songs folder not found: set songs_dir in config.json".into()
+                };
+            }
+            (Some(area), Some(songs)) => {
+                if self.index.is_none() || self.index_songs.as_deref() != Some(songs) {
+                    self.build_index(songs)?;
                 }
-                (_, None) => {
-                    self.status.message = if self.status.lazer {
-                        "osu!lazer keeps maps in its own store: set songs_dir in config.json to a folder of .osu files".into()
-                    } else {
-                        "Songs folder not found: set songs_dir in config.json".into()
-                    };
+                for f in &fresh {
+                    added += self.handle(f, area) as usize;
                 }
-                (Some(area), Some(songs)) => {
-                    if self.index.is_none() || self.index_songs.as_deref() != Some(songs) {
-                        self.build_index(songs)?;
-                    }
-                    for f in &fresh {
-                        added += self.handle(f, area) as usize;
-                    }
-                    // A replay for a map that was not in Songs yet: look again
-                    // once the Songs folder has changed.
-                    if !self.nomap.is_empty() && dir_mtime(songs) != self.index_mtime {
-                        self.build_index(songs)?;
-                        for f in self.nomap.clone() {
-                            added += self.handle(&f, area) as usize;
-                        }
+                // A replay for a map that was not in Songs yet: look again
+                // once the Songs folder has changed.
+                if !self.nomap.is_empty() && dir_mtime(songs) != self.index_mtime {
+                    self.build_index(songs)?;
+                    for f in self.nomap.clone() {
+                        added += self.handle(&f, area) as usize;
                     }
                 }
             }
         }
-        self.status.waiting_for_map = self.nomap.len();
-        if self.seen_files.len() != seen_before {
-            self.save_seen()?;
-        }
+
+        // Plays before seen-files: if the process dies between the two writes,
+        // a replay is re-read and found as a duplicate, never lost.
         if added > 0 {
             self.plays.sort_by_key(|p| p.timestamp);
             store::save(&self.home.join("data").join("plays.csv"), &self.plays)?;
             self.decide()?;
             self.status.message = format!("{added} new play(s) analysed");
         }
-        self.status.plays = self.plays.len();
+        if self.seen_dirty {
+            self.save_seen()?;
+            self.seen_dirty = false;
+        }
+        Ok(())
+    }
 
-        // Apply a recommended area, but never in the middle of a session.
-        if self.cfg.auto_apply && !self.status.osu_running {
-            if let (Some(rec), Some(a)) = (self.status.recommended.clone(), driver_area) {
-                if store::area_key(a.width, a.height) != rec {
-                    if let Err(e) = self.apply_area(&rec, probe) {
-                        self.status.message = format!("Could not change the tablet area: {e:#}");
-                    }
+    /// Apply a recommended area, but never in the middle of a session.
+    fn auto_apply(&mut self, probe: &Probe, driver: Option<TabletArea>) {
+        if !self.cfg.auto_apply || self.status.osu_running {
+            return;
+        }
+        if let (Some(rec), Some(a)) = (self.status.recommended.clone(), driver) {
+            if store::area_key(a.width, a.height) != rec {
+                if let Err(e) = self.apply_area(&rec, probe) {
+                    self.status.message = format!("Could not change the tablet area: {e:#}");
                 }
             }
         }
-        Ok(self.status.clone())
     }
 }
 
@@ -406,10 +443,7 @@ pub fn describe(s: &Status) -> String {
         Some((w, h)) => format!("Tablet area: {} mm (from {})\n", store::area_key(w, h), s.area_source),
         None => "Tablet area: unknown\n".to_string(),
     });
-    out.push_str(&format!(
-        "OpenTabletDriver: {}\n",
-        if s.otd_running { "running" } else { "not running" }
-    ));
+    out.push_str(&format!("OpenTabletDriver: {}\n", running_text(s.otd_running)));
     out.push_str(&format!("Plays logged: {}", s.plays));
     if s.waiting_for_map > 0 {
         out.push_str(&format!(" ({} waiting for their beatmap)", s.waiting_for_map));
@@ -422,4 +456,13 @@ pub fn describe(s: &Status) -> String {
         out.push_str(&format!("{}\n", s.message));
     }
     out
+}
+
+/// "running" or "not running", for console and tray text.
+pub fn running_text(running: bool) -> &'static str {
+    if running {
+        "running"
+    } else {
+        "not running"
+    }
 }
