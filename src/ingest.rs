@@ -17,6 +17,45 @@ pub enum Outcome {
     Bad(String),
 }
 
+/// How many replays of a batch ended in each outcome.
+#[derive(Default)]
+pub struct Counts {
+    pub added: usize,
+    pub duplicate: usize,
+    pub no_map: usize,
+    pub skipped: usize,
+    /// Unreadable files, including ones that could not be read from disk.
+    pub bad: usize,
+}
+
+impl Counts {
+    /// Tally one outcome. Returns the play to log, if there is one.
+    pub fn record(&mut self, outcome: Outcome) -> Option<Box<Play>> {
+        match outcome {
+            Outcome::Added(p) => {
+                self.added += 1;
+                Some(p)
+            }
+            Outcome::Duplicate => {
+                self.duplicate += 1;
+                None
+            }
+            Outcome::NoMap => {
+                self.no_map += 1;
+                None
+            }
+            Outcome::Skipped => {
+                self.skipped += 1;
+                None
+            }
+            Outcome::Bad(_) => {
+                self.bad += 1;
+                None
+            }
+        }
+    }
+}
+
 /// MD5 of the replay file, used as its identity in the play log.
 pub fn replay_id(bytes: &[u8]) -> String {
     beatmap::md5_hex(bytes)

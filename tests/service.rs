@@ -206,3 +206,25 @@ fn applying_an_area_rewrites_the_tablet_settings() {
     svc.set_auto_apply(true).unwrap();
     assert!(Config::load(&fx.home).unwrap().auto_apply);
 }
+
+#[test]
+fn read_only_tick_writes_and_ingests_nothing() {
+    let fx = Fixture::new("readonly");
+    std::fs::write(&fx.otd, OTD).unwrap();
+    std::fs::write(fx.osu.join("Data/r/a.osr"), replay_bytes(&fx.md5, 1_700_000_000, 0)).unwrap();
+    let mut svc = fx.service();
+    svc.read_only = true;
+
+    let s = svc.tick(&fx.running()).unwrap();
+    assert!(s.osu_running);
+    assert_eq!((s.plays, s.saved_replays), (0, 0));
+    assert_eq!(fx.archived(), 0);
+    assert!(!fx.home.join("data/plays.csv").exists());
+    assert!(!fx.home.join("data/seen_replays.csv").exists());
+    assert!(Config::load(&fx.home).unwrap().osu_dir.is_none());
+
+    // The same replay is picked up once the service is allowed to write.
+    svc.read_only = false;
+    assert_eq!(svc.tick(&fx.running()).unwrap().plays, 1);
+    assert!(fx.home.join("data/seen_replays.csv").exists());
+}
