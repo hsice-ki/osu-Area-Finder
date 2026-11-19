@@ -46,6 +46,8 @@ osu-area tablet              show the tablet driver's area
 osu-area tablet --set 100x62.5
 ```
 
+`status` and `tablet` (without `--set`) only read: they write no files, ingest no replays and change no area. `service` and the tray app write the report and decision once when they start, and then again after each new play.
+
 ### Limits of the background app
 
 - **Not yet run on Windows.** The Windows code is type-checked and the service logic is tested against a fake osu! folder, but the tray icon, the startup entry and the real OpenTabletDriver have not been tried.
