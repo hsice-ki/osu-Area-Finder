@@ -29,6 +29,38 @@ fn default_jump() -> f64 {
     2.0
 }
 
+/// Settings of one simulated-area model (see `simulate`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SimSettings {
+    pub enabled: bool,
+    /// Candidate widths in mm; heights keep the current area's aspect ratio.
+    pub min_width_mm: f64,
+    pub max_width_mm: f64,
+    pub step_mm: f64,
+    /// Plays with a saved replay and beatmap needed before suggesting.
+    pub min_plays: usize,
+    /// Required predicted gain in 300 rate, in percentage points.
+    pub min_gain_pp: f64,
+    /// Moving-average window that separates the smooth path from jitter.
+    /// Only the jitter model uses it.
+    pub smooth_ms: f64,
+}
+
+impl Default for SimSettings {
+    fn default() -> Self {
+        SimSettings {
+            enabled: true,
+            min_width_mm: 40.0,
+            max_width_mm: 140.0,
+            step_mm: 5.0,
+            min_plays: 20,
+            min_gain_pp: 1.0,
+            smooth_ms: 50.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     /// osu! install folder. Filled in automatically the first time osu! is seen running.
@@ -53,6 +85,12 @@ pub struct Config {
     /// Overrides the OpenTabletDriver settings file location.
     #[serde(default)]
     pub otd_settings: Option<PathBuf>,
+    /// Simulated area from the smooth path plus scaled jitter.
+    #[serde(default)]
+    pub sim_jitter: SimSettings,
+    /// Simulated area from scaling the whole cursor path.
+    #[serde(default)]
+    pub sim_rescale: SimSettings,
 }
 
 impl Default for Config {
@@ -66,6 +104,8 @@ impl Default for Config {
             auto_apply: false,
             jump_thresh: default_jump(),
             otd_settings: None,
+            sim_jitter: SimSettings::default(),
+            sim_rescale: SimSettings::default(),
         }
     }
 }

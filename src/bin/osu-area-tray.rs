@@ -6,6 +6,7 @@
 
 use osu_area::config;
 use osu_area::service::{self, Service, Status, SystemProbe};
+use osu_area::simulate::Model;
 use std::io::Write;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -15,6 +16,7 @@ use std::sync::{Arc, Mutex};
 enum Cmd {
     Decide,
     Apply,
+    ApplySim(Model),
     AutoApply(bool),
     Quit,
 }
@@ -74,6 +76,7 @@ fn worker(home: &Path, rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
             Err(RecvTimeoutError::Timeout) => Ok(()),
             Ok(Cmd::Decide) => svc.decide(),
             Ok(Cmd::Apply) => svc.apply_recommended(&now).map(|_| ()),
+            Ok(Cmd::ApplySim(m)) => svc.apply_sim(m, &now).map(|_| ()),
             Ok(Cmd::AutoApply(on)) => svc.set_auto_apply(on),
         };
         if let Err(e) = result {
@@ -186,6 +189,10 @@ mod windows_app {
         let s_message = MenuItem::new(" ", false, None);
         let m_check = MenuItem::new("Check now", true, None);
         let m_apply = MenuItem::new("Apply recommended area", false, None);
+        // One info line and one apply item per simulated-area model, in `Model::ALL` order.
+        let s_sims: Vec<MenuItem> = Model::ALL.iter().map(|m| MenuItem::new(format!("{}: off", m.label()), false, None)).collect();
+        let m_sims: Vec<MenuItem> =
+            Model::ALL.iter().map(|m| MenuItem::new(format!("Apply {} area", m.label()), false, None)).collect();
         let m_auto = CheckMenuItem::new("Apply area changes automatically", true, false, None);
         let m_startup = CheckMenuItem::new("Start when I sign in", true, startup::is_enabled(), None);
         let m_report = MenuItem::new("Open latest report", true, None);
@@ -200,8 +207,13 @@ mod windows_app {
             &s_decision,
             &s_message,
             &PredefinedMenuItem::separator(),
+            &s_sims[0],
+            &s_sims[1],
+            &PredefinedMenuItem::separator(),
             &m_check,
             &m_apply,
+            &m_sims[0],
+            &m_sims[1],
             &m_auto,
             &m_startup,
             &PredefinedMenuItem::separator(),
@@ -236,6 +248,8 @@ mod windows_app {
                         let _ = tx.send(Cmd::Decide);
                     } else if ev.id() == m_apply.id() {
                         let _ = tx.send(Cmd::Apply);
+                    } else if let Some(i) = m_sims.iter().position(|m| ev.id() == m.id()) {
+                        let _ = tx.send(Cmd::ApplySim(Model::ALL[i]));
                     } else if ev.id() == m_auto.id() {
                         let _ = tx.send(Cmd::AutoApply(m_auto.is_checked()));
                     } else if ev.id() == m_startup.id() {
@@ -282,6 +296,19 @@ mod windows_app {
                         Some(r) => format!("Apply recommended area ({r} mm)"),
                         None => "Apply recommended area".to_string(),
                     });
+                    for (i, m) in Model::ALL.iter().enumerate() {
+                        let sim = status.sims.iter().find(|s| s.label == m.label());
+                        s_sims[i].set_text(match sim {
+                            Some(s) => format!("{}: {}", s.label, s.detail),
+                            None => format!("{}: off", m.label()),
+                        });
+                        let rec = sim.and_then(|s| s.recommended.as_ref());
+                        m_sims[i].set_enabled(rec.is_some());
+                        m_sims[i].set_text(match rec {
+                            Some(r) => format!("Apply {} area ({r} mm)", m.label()),
+                            None => format!("Apply {} area", m.label()),
+                        });
+                    }
                     m_auto.set_checked(auto);
                     let _ = tray.set_tooltip(Some(format!("osu-area: {} plays, area {area}", status.plays)));
                     shown = status;

@@ -13,6 +13,7 @@ pub mod predict;
 pub mod replay;
 pub mod report;
 pub mod service;
+pub mod simulate;
 pub mod startup;
 pub mod store;
 pub mod util;
