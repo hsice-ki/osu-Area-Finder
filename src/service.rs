@@ -11,6 +11,7 @@ use crate::gate::Thresholds;
 use crate::ingest::{self, Outcome};
 use crate::osu::{self, OsuDirs};
 use crate::otd::{self, TabletArea};
+use crate::simulate::{self, Model};
 use crate::store::{self, Play};
 use crate::{pipeline, util};
 use anyhow::{Context, Result};
@@ -84,6 +85,8 @@ pub struct Status {
     pub decision: String,
     /// Area the gate recommends switching to, if any.
     pub recommended: Option<String>,
+    /// What each enabled simulated-area model suggests.
+    pub sims: Vec<simulate::Suggestion>,
     /// The most recent thing worth telling the user.
     pub message: String,
 }
@@ -112,6 +115,8 @@ pub struct Service {
     index_mtime: Option<SystemTime>,
     /// Replays that are waiting for their beatmap to show up.
     nomap: HashSet<PathBuf>,
+    /// Simulated 300 counts, one cache per model in `Model::ALL` order.
+    sim_cache: [simulate::Cache; 2],
     status: Status,
     /// A replay file is left alone until it is this old, so a file the game
     /// is still writing is never read half-finished.
@@ -138,6 +143,7 @@ impl Service {
             index_songs: None,
             index_mtime: None,
             nomap: HashSet::new(),
+            sim_cache: Default::default(),
             status: Status::default(),
             min_age_secs: 2,
             read_only: false,
@@ -182,7 +188,77 @@ impl Service {
         pipeline::write_report(&ev, &self.home.join("data"), &self.reports_dir())?;
         pipeline::write_decision(&ev, &self.bt_cfg, &self.thresholds, &self.home.join("decisions"))?;
         self.set_summary(&ev);
+        let rows: Vec<(usize, usize)> = ev.bt.preds.iter().map(|p| (p.idx, p.session)).collect();
+        self.run_sims(&rows);
         Ok(())
+    }
+
+    /// Re-judge the saved replays at other areas and update the suggestions.
+    /// shortcut: every start re-simulates all saved replays (nothing is kept on
+    /// disk), upgrade by persisting `sim_cache` if startup gets slow.
+    fn run_sims(&mut self, rows: &[(usize, usize)]) {
+        self.status.sims.clear();
+        let models: Vec<Model> = Model::ALL.into_iter().filter(|&m| self.sim_settings(m).enabled).collect();
+        let latest = self.plays.iter().max_by_key(|p| p.timestamp).map(|p| (p.area_w_mm, p.area_h_mm));
+        let (Some(cur), false) = (self.status.area.or(latest), models.is_empty()) else { return };
+
+        let songs = self
+            .cfg
+            .songs_dir
+            .clone()
+            .or_else(|| self.cfg.osu_dir.as_deref().map(OsuDirs::from_root).and_then(|d| d.songs))
+            .filter(|s| s.is_dir());
+        if let Some(songs) = songs {
+            if self.index.is_none() || self.index_songs.as_deref() != Some(&songs) {
+                if let Err(e) = self.build_index(&songs) {
+                    self.status.message = format!("Cannot index beatmaps for the area simulation: {e:#}");
+                }
+            }
+        }
+        // Archived replays are named `<date>_<time>_<first 8 of the replay id>.osr`.
+        let archive: HashMap<String, PathBuf> = beatmap::find_files(&self.archive_dir(), "osr")
+            .into_iter()
+            .filter_map(|f| {
+                let id = f.file_stem()?.to_str()?.rsplit('_').next()?.to_string();
+                Some((id, f))
+            })
+            .collect();
+        let index = self.index.as_ref();
+        let mut load = |p: &Play| {
+            let path = archive.get(&p.replay_id[..8.min(p.replay_id.len())])?;
+            let rp = crate::replay::parse(&std::fs::read(path).ok()?).ok()?;
+            let map = index?.map.get(&p.beatmap_md5.to_ascii_lowercase())?;
+            let bm = beatmap::parse(&String::from_utf8_lossy(&std::fs::read(map).ok()?)).ok()?;
+            Some((bm, rp))
+        };
+        let mut caches = std::mem::take(&mut self.sim_cache);
+        let mut out = Vec::new();
+        for m in models {
+            let i = Model::ALL.iter().position(|&x| x == m).unwrap_or(0);
+            let st = self.sim_settings(m).clone();
+            out.push(simulate::suggest(m, &st, &self.plays, rows, cur, self.cfg.jump_thresh, &mut caches[i], &mut load));
+        }
+        self.sim_cache = caches;
+        self.status.sims = out;
+    }
+
+    fn sim_settings(&self, m: Model) -> &crate::config::SimSettings {
+        match m {
+            Model::Jitter => &self.cfg.sim_jitter,
+            Model::Rescale => &self.cfg.sim_rescale,
+        }
+    }
+
+    /// Apply the area a simulated-area model currently suggests.
+    pub fn apply_sim(&mut self, m: Model, probe: &Probe) -> Result<String> {
+        let rec = self
+            .status
+            .sims
+            .iter()
+            .find(|s| s.label == m.label())
+            .and_then(|s| s.recommended.clone())
+            .with_context(|| format!("{} has no area to suggest", m.label()))?;
+        self.apply_area(&rec, probe)
     }
 
     fn set_summary(&mut self, ev: &pipeline::Evaluation) {
@@ -451,6 +527,9 @@ pub fn describe(s: &Status) -> String {
     out.push('\n');
     if let Some(r) = &s.recommended {
         out.push_str(&format!("Recommended area: {r} mm\n"));
+    }
+    for sim in &s.sims {
+        out.push_str(&format!("{}: {}\n", sim.label, sim.detail));
     }
     if !s.message.is_empty() {
         out.push_str(&format!("{}\n", s.message));

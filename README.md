@@ -48,6 +48,17 @@ osu-area tablet --set 100x62.5
 
 `status` and `tablet` (without `--set`) only read: they write no files, ingest no replays and change no area. `service` and the tray app write the report and decision once when they start, and then again after each new play.
 
+### Simulated area suggestions
+
+Besides the gate (which only compares areas you have played on), the app re-judges your saved replays as if they were played on other areas, and suggests the one with the best predicted 300 rate. Two models, each shown in the tray menu with its own **Apply ... area** item:
+
+- **Smooth path + jitter:** keeps your intended cursor path and scales only the fast jitter by the area ratio (a smaller area amplifies it). It assumes you adapt your arm movement to the new area.
+- **Cursor rescale:** scales the whole cursor path. It assumes your hand moves exactly as before, so it leans toward the area you already use.
+
+A suggestion needs at least `min_gain_pp` predicted gain and a 95% lower bound above zero (bootstrap over whole sessions). Candidates keep your current width-to-height ratio. Replays are read from the app's `replays` folder, so only plays saved there count. Both are estimates, not measurements: try a suggested area before trusting it. Auto-apply does not use them; apply them from the tray.
+
+Each model has its own block in `config.json` (`sim_jitter`, `sim_rescale`): `enabled`, `min_width_mm`, `max_width_mm`, `step_mm`, `min_plays`, `min_gain_pp`, and `smooth_ms` (jitter model only: the window that separates the smooth path from jitter).
+
 ### Limits of the background app
 
 - **Not yet run on Windows.** The Windows code is type-checked and the service logic is tested against a fake osu! folder, but the tray icon, the startup entry and the real OpenTabletDriver have not been tried.

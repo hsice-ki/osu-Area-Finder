@@ -101,6 +101,10 @@ fn finds_osu_saves_and_ingests_new_replays() {
     assert_eq!(fx.archived(), 1);
     assert!(s.decision.contains("Tablet area: keep 100.00x62.50 mm"), "{}", s.decision);
     assert_eq!(Config::load(&fx.home).unwrap().osu_dir, Some(fx.osu.clone()));
+    // Both simulated-area models report, and wait for more plays.
+    assert_eq!(s.sims.len(), 2);
+    assert!(s.sims.iter().all(|m| m.recommended.is_none() && m.detail.contains("need 20")), "{:?}", s.sims);
+    assert!(svc.apply_sim(osu_area::simulate::Model::Jitter, &Probe::default()).is_err());
 
     // A manual export of the same play, a taiko replay and a broken file.
     std::fs::create_dir_all(fx.osu.join("Replays")).unwrap();

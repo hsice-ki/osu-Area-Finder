@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Simulated area suggestions.** Saved replays are re-judged at other tablet areas with two models (smooth path + jitter, and plain cursor rescale). Each has its own `config.json` block and tray items. See the README.
+
 ## 0.3.0
 
 Released from PR #3 (refactor) and PR #4 (version bump).
